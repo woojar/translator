@@ -29,6 +29,9 @@ CREATE TABLE IF NOT EXISTS entries (
 )
 """
 
+#: Makes the periodic expired-row cleanup cheap.
+_INDEX = "CREATE INDEX IF NOT EXISTS entries_created ON entries (created)"
+
 
 def enabled() -> bool:
     """Return False when ``GD_NO_CACHE`` asks us to stay out of the way."""
@@ -36,14 +39,20 @@ def enabled() -> bool:
 
 
 def ttl_seconds() -> int:
-    """Entry lifetime; ``GD_CACHE_TTL=0`` means "never expire"."""
+    """Entry lifetime; ``GD_CACHE_TTL=0`` means "never expire".
+
+    Negative values are treated as invalid rather than clamped to 0, because
+    clamping would silently turn a typo (or a mistaken "disable" attempt) into
+    "keep stale translations forever".
+    """
     raw = os.environ.get("GD_CACHE_TTL")
     if not raw:
         return DEFAULT_TTL_SECONDS
     try:
-        return max(0, int(raw))
+        value = int(raw)
     except ValueError:
         return DEFAULT_TTL_SECONDS
+    return value if value >= 0 else DEFAULT_TTL_SECONDS
 
 
 def cache_path() -> Path:
@@ -70,9 +79,16 @@ def _connect() -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Short busy timeout + WAL so concurrent GoldenDict lookups don't block.
     connection = sqlite3.connect(path, timeout=1.0, isolation_level=None)
-    connection.execute("PRAGMA busy_timeout=1000")
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute(_SCHEMA)
+    try:
+        connection.execute("PRAGMA busy_timeout=1000")
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute(_SCHEMA)
+        connection.execute(_INDEX)
+    except BaseException:
+        # Don't leak the handle when schema setup fails (corrupt DB, read-only
+        # directory, lock contention, ...).
+        connection.close()
+        raise
     return connection
 
 
@@ -103,6 +119,7 @@ def put(key: str, result: Translation) -> None:
     """Store a translation, ignoring any storage failure."""
     if not enabled():
         return
+    now = time.time()
     try:
         with closing(_connect()) as connection:
             connection.execute(
@@ -111,7 +128,14 @@ def put(key: str, result: Translation) -> None:
                 "ON CONFLICT(key) DO UPDATE SET "
                 "translation=excluded.translation, detected=excluded.detected, "
                 "provider=excluded.provider, created=excluded.created",
-                (key, result.text, result.detected, result.provider, time.time()),
+                (key, result.text, result.detected, result.provider, now),
             )
+            # Writes are the only maintenance opportunity: drop rows that are
+            # already expired so the file does not grow forever.
+            ttl = ttl_seconds()
+            if ttl:
+                connection.execute(
+                    "DELETE FROM entries WHERE created < ?", (now - ttl,)
+                )
     except (sqlite3.Error, OSError):
         return

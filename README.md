@@ -28,12 +28,20 @@ users share one egress address. This tool works around that:
   (`translate.googleapis.com`), then `mymemory` (an independent service). A
   `deep-translator` back end is also available but not enabled by default.
 - **Bounded time** — every request has a connect/read timeout, and the whole
-  lookup has a deadline, so a lookup can never hang GoldenDict.
-- **HTTP 429 fails over immediately** instead of backing off against an
-  endpoint that is already refusing us. Only genuinely transient errors
-  (connection resets, 5xx) are retried.
-- **Never crashes** — any failure, including a broken pipe or a changed page
-  layout upstream, is rendered as an HTML message instead of a traceback.
+  lookup runs behind a hard wall-clock deadline. Even a proxy that stalls or
+  trickles bytes cannot hang GoldenDict.
+- **Fail over, don't retry** — a request that fails (connection reset, 5xx,
+  HTTP 429) moves straight to the next provider instead of retrying the same
+  endpoint. Retrying would burn the deadline against a service that is
+  already refusing us.
+- **Never crashes** — any failure, including a broken pipe, missing stdio, or
+  a changed page layout upstream, is rendered as an HTML message or ignored
+  instead of producing a traceback.
+- **Bounded requests** — very long input is truncated by both character count
+  and percent-encoded URL length, so CJK text cannot overflow proxy/server
+  request-line limits.
+- **Cache hygiene** — expired cache rows are pruned as new lookups are
+  written, so the database does not grow without bound.
 
 ## Installation
 
@@ -81,10 +89,10 @@ GoldenDict command line.
 | `GD_TGT` | `en` / `zh-CN` | Target language code (see *Behaviour*). |
 | `GD_PROVIDERS` | `google-m,google-json,mymemory` | Comma-separated back ends to try, in order. Also available: `deep-translator`. |
 | `GD_TIMEOUT` | `5` | Read timeout per request, in seconds. |
-| `GD_DEADLINE` | `12` | Budget for the whole lookup, in seconds. |
+| `GD_DEADLINE` | `12` | Hard wall-clock budget for the whole lookup, in seconds. |
 | `GD_PROXY` | – | Proxy for both http and https; overrides `HTTP_PROXY` / `HTTPS_PROXY`. |
 | `GD_NO_CACHE` | – | Set to `1` to disable the cache. |
-| `GD_CACHE_TTL` | `2592000` | Cache entry lifetime in seconds; `0` never expires. |
+| `GD_CACHE_TTL` | `2592000` | Cache entry lifetime in seconds; `0` never expires, negative values use the default. |
 | `GD_CACHE_DIR` | platform cache dir | Where to keep `translations.sqlite3`. |
 | `GD_DEBUG` | – | Set to `1` to show which provider answered, how long it took, and why others failed. |
 

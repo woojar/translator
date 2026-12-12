@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
+import time as real_time
+from contextlib import closing
+from urllib.parse import quote
 
 import pytest
 
@@ -123,9 +127,12 @@ def test_timeout_is_always_bounded(monkeypatch):
     monkeypatch.setenv("GD_TIMEOUT", "2")
     assert _net.request_timeout() == (2.0, 2.0)
 
-    for bad in ("garbage", "0", "-5"):
+    for bad in ("garbage", "0", "-5", "inf", "-inf", "nan"):
         monkeypatch.setenv("GD_TIMEOUT", bad)
         assert _net.request_timeout()[1] == _net.DEFAULT_READ_TIMEOUT
+
+    monkeypatch.setenv("GD_DEADLINE", "inf")
+    assert _net.deadline_seconds() == _net.DEFAULT_DEADLINE
 
 
 def test_proxy_precedence(monkeypatch):
@@ -141,13 +148,42 @@ def test_proxy_precedence(monkeypatch):
     }
 
 
-def test_session_retries_exclude_rate_limiting():
+def test_session_does_not_retry_the_same_endpoint():
     session = _net.build_session()
     try:
         retry = session.get_adapter("https://example.com").max_retries
         assert 429 not in retry.status_forcelist
         assert 503 in retry.status_forcelist
-        assert retry.total == 1
+        # Provider fallback is the retry strategy; retrying one endpoint burns
+        # the lookup deadline.
+        assert retry.total == 0
+    finally:
+        session.close()
+
+
+def test_gd_proxy_beats_standard_environment_proxy(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://env-proxy:8080")
+    monkeypatch.setenv("GD_PROXY", "http://override:3128")
+
+    session = _net.build_session()
+    try:
+        merged = session.merge_environment_settings(
+            "https://translate.google.com/m", {}, None, None, None
+        )
+        assert merged["proxies"]["https"] == "http://override:3128"
+        assert merged["proxies"]["http"] == "http://override:3128"
+    finally:
+        session.close()
+
+
+def test_gd_proxy_preserves_ca_bundle_environment(monkeypatch):
+    monkeypatch.setenv("GD_PROXY", "http://override:3128")
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/tmp/corp-ca.pem")
+
+    session = _net.build_session()
+    try:
+        assert session.trust_env is False
+        assert session.verify == "/tmp/corp-ca.pem"
     finally:
         session.close()
 
@@ -222,6 +258,12 @@ def test_mymemory_rejects_long_text():
         _providers.mymemory("x" * 600, "en", "zh-CN", session, TIMEOUT)
 
 
+def test_mymemory_rejects_non_dict_payload():
+    session = FakeSession(FakeResponse(payload=["unexpected", "list"]))
+    with pytest.raises(ProviderError, match="unexpected response shape"):
+        _providers.mymemory("hi", "en", "zh-CN", session, TIMEOUT)
+
+
 def test_deep_translator_none_result_is_an_error(monkeypatch):
     """GoogleTranslator.translate() can return None; that must not leak out."""
     from deep_translator import google as google_module
@@ -275,6 +317,33 @@ def test_cache_respects_ttl(monkeypatch):
 
     monkeypatch.setenv("GD_CACHE_TTL", "0")  # 0 == never expire
     assert _cache.get(key) is not None
+
+
+def test_cache_negative_ttl_falls_back_to_default(monkeypatch):
+    monkeypatch.setenv("GD_CACHE_TTL", "-1")
+    assert _cache.ttl_seconds() == _cache.DEFAULT_TTL_SECONDS
+
+
+def test_cache_prunes_expired_rows_on_write(monkeypatch):
+    monkeypatch.setenv("GD_CACHE_TTL", "1")
+    old_key = _cache.make_key("old", "auto", "zh-CN")
+    _cache.put(old_key, Translation("旧", None, "google-m"))
+
+    # Backdate the row past the TTL without waiting.
+    with closing(_cache._connect()) as connection:
+        connection.execute(
+            "UPDATE entries SET created = ? WHERE key = ?",
+            (real_time.time() - 100, old_key),
+        )
+
+    new_key = _cache.make_key("new", "auto", "zh-CN")
+    _cache.put(new_key, Translation("新", None, "google-m"))
+
+    with closing(_cache._connect()) as connection:
+        remaining = connection.execute(
+            "SELECT key FROM entries ORDER BY key"
+        ).fetchall()
+    assert remaining == [(new_key,)]
 
 
 def test_cache_can_be_disabled(monkeypatch):
@@ -418,6 +487,25 @@ def test_translate_stops_at_deadline(monkeypatch):
     assert "deadline exceeded" in output
 
 
+def test_translate_enforces_hard_deadline(monkeypatch):
+    def stuck_provider(text, source, target, session, timeout):
+        real_time.sleep(2.0)
+        return Translation("late", None, "stuck")
+
+    monkeypatch.setitem(_providers.REGISTRY, "stuck", stuck_provider)
+    monkeypatch.setenv("GD_PROVIDERS", "stuck")
+    monkeypatch.setenv("GD_DEADLINE", "0.3")
+
+    started = real_time.monotonic()
+    output = translator.translate("hello")
+    elapsed = real_time.monotonic() - started
+
+    # Per-request timeouts are ignored by this provider; only the watchdog can
+    # cut the lookup off long before the two-second sleep finishes.
+    assert elapsed < 1.0
+    assert "deadline" in output.lower()
+
+
 def test_translate_shrinks_timeout_to_fit_deadline(monkeypatch):
     seen = []
 
@@ -431,8 +519,30 @@ def test_translate_shrinks_timeout_to_fit_deadline(monkeypatch):
 
     translator.translate("hello")
     connect, read = seen[0]
-    assert read <= 2.0  # half of the remaining budget
+    # One attempt must fit inside the remaining budget...
+    assert connect + read <= 4.0
     assert connect <= _net.CONNECT_TIMEOUT
+    # ...without starving either phase; a read at the 0.05s floor would fail
+    # even against a healthy endpoint.
+    assert read > 1.0
+
+
+def test_translate_keeps_a_usable_read_timeout_near_the_deadline(monkeypatch):
+    """The last fallback must not get only the 0.05s read floor."""
+    seen = []
+
+    def provider(text, source, target, session, timeout):
+        seen.append(timeout)
+        return Translation("ok", None, "x")
+
+    monkeypatch.setitem(_providers.REGISTRY, "x", provider)
+    monkeypatch.setenv("GD_PROVIDERS", "x")
+    monkeypatch.setenv("GD_DEADLINE", "2.5")
+
+    translator.translate("hello")
+    connect, read = seen[0]
+    assert connect + read <= 2.5
+    assert read > 0.5
 
 
 def test_translate_escapes_html(monkeypatch):
@@ -474,6 +584,18 @@ def test_translate_truncates_overlong_input(monkeypatch):
 
     translator.translate("y" * 10_000)
     assert len(seen[0]) == translator.MAX_INPUT_CHARS
+
+
+def test_normalise_bounds_percent_encoded_length():
+    word = translator._normalise("你" * 10_000)
+    assert word  # still something to translate
+    assert len(word) < translator.MAX_INPUT_CHARS
+    assert len(quote(word, safe="")) <= translator.MAX_ENCODED_CHARS
+
+
+def test_normalise_replaces_lone_surrogates():
+    """PEP 383 argv can hold lone surrogates; quote() must not raise on them."""
+    assert translator._normalise("hi\udcff") == "hi?"
 
 
 def test_unknown_provider_name_is_reported(monkeypatch):
@@ -563,6 +685,32 @@ def test_main_tolerates_broken_pipe(monkeypatch):
             pass
 
     monkeypatch.setattr("sys.stdout", BrokenStdout())
+    translator.main()  # must not raise
+
+
+def test_main_tolerates_missing_stdout(monkeypatch):
+    monkeypatch.setitem(
+        _providers.REGISTRY, "x", _stub_provider(result=Translation("你好", None, "x"))
+    )
+    monkeypatch.setenv("GD_PROVIDERS", "x")
+    monkeypatch.setattr("sys.argv", ["translator", "hello"])
+    monkeypatch.setattr("sys.stdout", None)
+
+    translator.main()  # must not raise
+
+
+def test_main_tolerates_closed_stdin(monkeypatch):
+    monkeypatch.setitem(
+        _providers.REGISTRY, "x", _stub_provider(result=Translation("你好", None, "x"))
+    )
+    monkeypatch.setenv("GD_PROVIDERS", "x")
+    monkeypatch.setattr("sys.argv", ["translator"])
+
+    closed = io.StringIO("hello")
+    closed.close()
+    monkeypatch.setattr("sys.stdin", closed)
+    monkeypatch.setattr("sys.stdout", io.StringIO())
+
     translator.main()  # must not raise
 
 

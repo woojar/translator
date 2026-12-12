@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import html
 import json
+import threading
 from contextlib import contextmanager
 from typing import Callable, Iterator, NamedTuple
 
@@ -158,14 +159,23 @@ def mymemory(
     except (ValueError, json.JSONDecodeError) as exc:
         raise ProviderError(f"{provider}: malformed response ({exc})") from exc
 
-    data = payload.get("responseData") if isinstance(payload, dict) else None
-    translated = (data or {}).get("translatedText") or ""
-    status = str(payload.get("responseStatus")) if isinstance(payload, dict) else ""
+    if not isinstance(payload, dict):
+        raise ProviderError(f"{provider}: unexpected response shape")
+    data = payload.get("responseData")
+    translated = data.get("translatedText") if isinstance(data, dict) else None
+    if not isinstance(translated, str):
+        translated = ""
+    status = str(payload.get("responseStatus"))
     if status != "200" or not translated:
-        detail = (payload or {}).get("responseDetails") or f"status {status}"
+        detail = payload.get("responseDetails") or f"status {status}"
         raise ProviderError(f"{provider}: {detail}")
 
     return Translation(html.unescape(translated).strip(), resolved, provider)
+
+
+#: Serialises the module-level swap below so concurrent in-process lookups
+#: cannot restore each other's ``requests`` reference.
+_BOUNDED_TIMEOUT_LOCK = threading.Lock()
 
 
 @contextmanager
@@ -185,12 +195,13 @@ def _bounded_timeout(module, timeout: tuple[float, float]) -> Iterator[None]:
             kwargs.setdefault("timeout", timeout)
             return requests.get(*args, **kwargs)
 
-    original = module.requests
-    module.requests = _Shim()
-    try:
-        yield
-    finally:
-        module.requests = original
+    with _BOUNDED_TIMEOUT_LOCK:
+        original = module.requests
+        module.requests = _Shim()
+        try:
+            yield
+        finally:
+            module.requests = original
 
 
 def deep_translator_google(

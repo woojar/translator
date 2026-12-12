@@ -1,14 +1,16 @@
 """HTTP plumbing: bounded timeouts, retries, proxies.
 
 Every network call made by this package goes through :func:`build_session`,
-which guarantees a connect/read timeout and a small number of retries for
-*transient* failures only. Rate limiting (HTTP 429) is deliberately **not**
-retried: failing over to the next provider is faster and more likely to
-succeed than backing off against the same endpoint.
+which guarantees a connect/read timeout. Requests are **not** retried by
+default: the provider fallback chain is the retry strategy, and retrying the
+same endpoint burns the lookup deadline, especially when the failure is rate
+limiting (HTTP 429). ``retries`` is kept as a parameter for callers that
+really want the old behaviour.
 """
 
 from __future__ import annotations
 
+import math
 import os
 
 import requests
@@ -42,7 +44,9 @@ def _positive_float_env(name: str, default: float) -> float:
         value = float(raw)
     except ValueError:
         return default
-    return value if value > 0 else default
+    # Reject inf/nan too: they would make the deadline or a socket timeout
+    # meaningless (and ``Thread.join(inf)`` raises OverflowError).
+    return value if value > 0 and math.isfinite(value) else default
 
 
 def request_timeout() -> tuple[float, float]:
@@ -80,8 +84,14 @@ def pick_proxies() -> dict[str, str] | None:
     return proxies
 
 
-def build_session(retries: int = 1) -> requests.Session:
-    """Return a session that retries transient errors and never hangs."""
+def build_session(retries: int = 0) -> requests.Session:
+    """Return a session with bounded timeouts and optional retries.
+
+    ``retries`` defaults to 0 because :mod:`translator` already fails over to
+    the next provider, which is bounded by the lookup deadline. Callers that
+    opt into retries accept that one slow endpoint can consume more of that
+    budget.
+    """
     retry = Retry(
         total=retries,
         connect=retries,
@@ -90,12 +100,14 @@ def build_session(retries: int = 1) -> requests.Session:
         status_forcelist=_TRANSIENT_STATUS,
         allowed_methods=frozenset({"GET"}),
         backoff_factor=0.4,
-        backoff_max=1.5,
+        # No ``backoff_max`` here: it only exists in urllib3 >= 2 and
+        # ``requests`` still permits urllib3 1.x.
         # Google's 429 pages carry no useful Retry-After; obeying one would
         # stall GoldenDict for seconds.
         respect_retry_after_header=False,
         # Let the caller inspect the response instead of raising deep inside
-        # urllib3, so a 429 can fail over immediately.
+        # urllib3, so a 429 can fail over immediately. Like the status/backoff
+        # fields above, this only matters when ``retries > 0``.
         raise_on_status=False,
     )
     adapter = HTTPAdapter(max_retries=retry)
@@ -113,4 +125,17 @@ def build_session(retries: int = 1) -> requests.Session:
     proxies = pick_proxies()
     if proxies:
         session.proxies.update(proxies)
+    if os.environ.get("GD_PROXY"):
+        # ``GD_PROXY`` is an explicit override. Without this, requests'
+        # ``trust_env`` merges HTTP_PROXY/HTTPS_PROXY/ALL_PROXY on top of the
+        # session proxies at request time (request-level settings win), so a
+        # stale environment proxy would silently override GD_PROXY.
+        session.trust_env = False
+        # Keep the CA-bundle escape hatch that trust_env would otherwise
+        # provide; corporate MITM proxies often rely on it.
+        bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get(
+            "CURL_CA_BUNDLE"
+        )
+        if bundle:
+            session.verify = bundle
     return session

@@ -34,7 +34,9 @@ from __future__ import annotations
 import html
 import os
 import sys
+import threading
 import time
+from urllib.parse import quote
 
 from . import _cache, _net, _providers
 from ._lang import contains_cjk, pick_languages
@@ -45,8 +47,18 @@ __all__ = ["translate", "main"]
 #: Google rejects anything longer; truncate instead of failing the lookup.
 MAX_INPUT_CHARS = 4800
 
+#: Percent-encoded GET query values expand up to ~9x for CJK. Keep the whole
+#: request line comfortably below the 8 KiB limit many proxies enforce.
+MAX_ENCODED_CHARS = 7000
+
 #: Raw network errors can be paragraphs long; keep the popup readable.
 MAX_DETAIL_CHARS = 240
+
+#: Don't start a provider attempt with less budget than this.
+MIN_PROVIDER_BUDGET = 0.2
+
+#: Small grace period for the worker thread to notice it should stop.
+DEADLINE_GRACE = 0.1
 
 _TRUTHY = {"1", "true", "yes", "on"}
 
@@ -89,12 +101,39 @@ _INVISIBLE = str.maketrans(
 )
 
 
+def _encoded_length(text: str) -> int:
+    """Length of *text* once percent-encoded for a GET query value."""
+    return len(quote(text, safe=""))
+
+
 def _normalise(word: str) -> str:
-    """Trim and bound the incoming word so providers cannot reject it."""
+    """Trim and bound the incoming word so providers cannot reject it.
+
+    Two limits apply: a character cap (Google's documented limit) and a
+    percent-encoded cap. The latter matters for CJK, where a 4 800-character
+    word becomes a ~43 KiB URL and is rejected by most proxies.
+    """
     word = (word or "").translate(_INVISIBLE).strip()
+    # ``sys.argv`` can carry undecodable bytes as lone surrogates on POSIX
+    # (PEP 383 ``surrogateescape``). They have no UTF-8 encoding, so ``quote``
+    # below would raise ``UnicodeEncodeError`` out of ``translate()``'s "never
+    # raises" contract. Replace them with "?" instead.
+    word = word.encode("utf-8", "replace").decode("utf-8")
     if len(word) > MAX_INPUT_CHARS:
         word = word[:MAX_INPUT_CHARS]
-    return word
+    if _encoded_length(word) <= MAX_ENCODED_CHARS:
+        return word
+
+    # Encoded length grows monotonically with the prefix length, so binary
+    # search the longest safe prefix instead of guessing a character count.
+    low, high = 0, len(word)
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _encoded_length(word[:middle]) <= MAX_ENCODED_CHARS:
+            low = middle
+        else:
+            high = middle - 1
+    return word[:low]
 
 
 def _provider_order() -> tuple[str, ...]:
@@ -106,13 +145,16 @@ def _provider_order() -> tuple[str, ...]:
     return names or _providers.DEFAULT_ORDER
 
 
-def _fetch(word: str, source: str, target: str) -> tuple[Translation, list[str]]:
+def _fetch_providers(
+    word: str, source: str, target: str, budget: float
+) -> tuple[Translation, list[str]]:
     """Try each provider in order until one succeeds.
 
     Returns the translation plus the diagnostics collected on the way, and
-    raises :class:`TranslationFailed` when every provider failed.
+    raises :class:`TranslationFailed` when every provider failed. The whole
+    loop is expected to finish within *budget* seconds.
     """
-    deadline = time.monotonic() + _net.deadline_seconds()
+    deadline = time.monotonic() + budget
     connect_timeout, read_timeout = _net.request_timeout()
     problems: list[str] = []
     session = _net.build_session()
@@ -124,16 +166,19 @@ def _fetch(word: str, source: str, target: str) -> tuple[Translation, list[str]]
                 continue
 
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining <= MIN_PROVIDER_BUDGET:
                 problems.append("deadline exceeded before all providers were tried")
                 break
-            # Shrink the per-request timeout to fit the remaining budget so the
-            # whole lookup stays close to GD_DEADLINE. Halved because the
-            # session may retry a transient failure once.
-            timeout = (
-                min(connect_timeout, remaining),
-                max(1.0, min(read_timeout, remaining / 2)),
-            )
+            # Size the connect/read caps so one attempt fits in what is left.
+            # Requests are not retried by default, so no doubling here.
+            # Split the remainder in the same ratio as the configured caps:
+            # giving connect the whole remainder would leave only the 0.05s
+            # floor for the read whenever less than CONNECT_TIMEOUT is left,
+            # which starves the later fallbacks.
+            cap_total = connect_timeout + read_timeout
+            connect = min(connect_timeout, remaining * connect_timeout / cap_total)
+            read = max(0.05, min(read_timeout, remaining - connect))
+            timeout = (connect, read)
 
             try:
                 return provider(word, source, target, session, timeout), problems
@@ -145,6 +190,41 @@ def _fetch(word: str, source: str, target: str) -> tuple[Translation, list[str]]
         session.close()
 
     raise TranslationFailed("; ".join(problems) or "no providers configured")
+
+
+def _fetch(word: str, source: str, target: str) -> tuple[Translation, list[str]]:
+    """Run :func:`_fetch_providers` behind a hard wall-clock deadline.
+
+    Per-request timeouts do not bound DNS resolution or a server that keeps
+    trickling bytes, so a worker thread is used as a final guard. It is a
+    daemon: if it overruns, the lookup returns an error and the process can
+    exit without waiting for the abandoned request.
+    """
+    budget = _net.deadline_seconds()
+    outcome: list[object] = []
+
+    def run() -> None:
+        try:
+            outcome.append(_fetch_providers(word, source, target, budget))
+        except BaseException as exc:  # re-raised in the calling thread
+            outcome.append(exc)
+
+    worker = threading.Thread(target=run, name="translator-fetch", daemon=True)
+    worker.start()
+    worker.join(budget + DEADLINE_GRACE)
+
+    if worker.is_alive():
+        raise TranslationFailed(
+            f"deadline of {budget:g}s exceeded while waiting for a provider"
+        )
+    if not outcome:
+        # Defensive only: ``run`` always appends exactly one item.
+        raise TranslationFailed("provider worker returned no result")
+
+    result = outcome[0]
+    if isinstance(result, BaseException):
+        raise result
+    return result  # type: ignore[return-value]
 
 
 def _render_html(
@@ -231,7 +311,7 @@ def main() -> None:
     else:
         try:
             word = sys.stdin.read() if sys.stdin is not None else ""
-        except (OSError, UnicodeDecodeError):
+        except (OSError, ValueError, UnicodeError):
             word = ""
 
     try:
@@ -239,12 +319,13 @@ def main() -> None:
     except Exception as exc:  # noqa: BLE001 - a traceback is useless to GoldenDict
         output = _render_error("Translator error", f"{type(exc).__name__}: {exc}")
 
-    if not output:
+    stdout = sys.stdout
+    if not output or stdout is None:
         return
     try:
-        sys.stdout.write(output + "\n")
-        sys.stdout.flush()
-    except (BrokenPipeError, OSError):
+        stdout.write(output + "\n")
+        stdout.flush()
+    except (BrokenPipeError, OSError, ValueError):
         # GoldenDict closed the pipe early (e.g. the popup was dismissed).
         pass
 
