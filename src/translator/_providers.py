@@ -247,4 +247,4 @@ REGISTRY: dict[str, Provider] = {
 #: Tried in this order. ``google-m`` first because it is the endpoint that
 #: survives shared/corporate egress IPs best; the JSON endpoint is more often
 #: rate limited, and MyMemory is an independent last resort.
-DEFAULT_ORDER = ("google-m", "google-json", "mymemory")
+DEFAULT_ORDER = ("google-json", "google-m", "mymemory")
